@@ -1,0 +1,26 @@
+# ESP-IDF build output
+build/
+build.*
+managed_components/
+dependencies.lock
+
+# Local configuration backups
+sdkconfig.old
+sdkconfig.*.backup
+sdkconfig.initial-backup
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~
+
+# Temporary source backups
+*.bak
+*.pre-*
+*.boot-baseline
+
+# Python
+__pycache__/
+*.pyc
