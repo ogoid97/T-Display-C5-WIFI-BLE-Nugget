@@ -16,8 +16,8 @@
 #include "wifi_monitor.h"
 
 #define EVENT_QUEUE_LENGTH    16
-#define MAX_TRACKED_APS       32
-#define SSID_LENGTH           32
+#define MAX_TRACKED_APS       100
+#define SSID_LENGTH           100
 #define CHANNEL_DWELL_MS 300
 static const char *TAG = "LUSI_WIFI";
 
@@ -279,15 +279,11 @@ static void promiscuous_rx(
     /* Log EVERY callback */
     static uint32_t callback_count = 0;
     callback_count++;
-    if ((callback_count % 10) == 0) {
-        ESP_LOGD(TAG, "RX CALLBACK #%lu: type=%u buffer=%p", 
-                 (unsigned long)callback_count, (unsigned)type, buffer);
-    }
+
     
     /* Log first callback ever received */
     static bool first_callback = true;
     if (first_callback) {
-        ESP_LOGI(TAG, "FIRST CALLBACK RECEIVED! type=%u", (unsigned)type);
         first_callback = false;
     }
 
@@ -318,21 +314,8 @@ static void promiscuous_rx(
             const unsigned first_byte_valid =
                 (type != WIFI_PKT_MISC && sample_len > 0);
 
-            ESP_LOGI(
-                TAG,
-                "RX TYPE: type=%u channel=%u rssi=%d sig_len=%u "
-                "first_byte_valid=%u first_byte=0x%02x",
-                (unsigned)type_value,
-                (unsigned)sample->rx_ctrl.channel,
-                (int)sample->rx_ctrl.rssi,
-                (unsigned)sample_len,
-                first_byte_valid,
-                first_byte_valid ? sample->payload[0] : 0
-            );
         }
-    } else {
-        ESP_LOGW(TAG, "RX TYPE: unexpected type=%u", (unsigned)type_value);
-    }
+    } 
 
     if (type != WIFI_PKT_MGMT) {
         rx_other_total++;
@@ -358,17 +341,6 @@ static void promiscuous_rx(
         rx_sample_rssi = packet->rx_ctrl.rssi;
         rx_sample_valid = true;
         
-        ESP_LOGI(
-            TAG,
-            "MGMT SAMPLE: dump_len=%u sig_len=%u payload_len_after_fcs=%u "
-            "fc=0x%02X channel=%u rssi=%d",
-            (unsigned)rx_sample_dump_len,
-            (unsigned)rx_sample_sig_len,
-            (unsigned)payload_len,
-            (unsigned)rx_sample_fc,
-            (unsigned)rx_sample_channel,
-            (int)rx_sample_rssi
-        );
     }
 
     /* Every management frame has a 24-byte MAC header. */
@@ -393,45 +365,15 @@ static void promiscuous_rx(
     if (subtype == 0x80 || subtype == 0x50) {
         if (subtype == 0x80) {
             rx_beacon_candidates++;
-            ESP_LOGD(
-                TAG,
-                "BEACON CANDIDATE: len=%u ch=%u rssi=%d fc=0x%02X",
-                payload_len,
-                packet->rx_ctrl.channel,
-                packet->rx_ctrl.rssi,
-                frame[0]
-            );
         } else {
             rx_non_beacon_mgmt++;
         }
 
         if (!parse_ap_advertisement(packet, &event)) {
             rx_parse_rejects++;
-            if (subtype == 0x80) {
-                ESP_LOGW(
-                    TAG,
-                    "BEACON PARSE FAILED: len=%u ch=%u rssi=%d fc=0x%02X",
-                    payload_len,
-                    packet->rx_ctrl.channel,
-                    packet->rx_ctrl.rssi,
-                    frame[0]
-                );
-            }
             return;
         }
         
-        /* Debug: log parsed beacon */
-        if (subtype == 0x80 && event.kind == MGMT_EVENT_AP_ADVERTISEMENT) {
-            ESP_LOGI(
-                TAG,
-                "BEACON PARSED: BSSID=%02X:%02X:%02X:%02X:%02X:%02X "
-                "SSID=%s CH=%u",
-                event.bssid[0], event.bssid[1], event.bssid[2],
-                event.bssid[3], event.bssid[4], event.bssid[5],
-                event.ssid[0] ? event.ssid : "<hidden>",
-                event.channel
-            );
-        }
     } else if (subtype == 0x40) {
         rx_non_beacon_mgmt++;
 
@@ -450,12 +392,7 @@ static void promiscuous_rx(
     if (xQueueSend(management_queue, &event, 0) != pdTRUE) {
         rx_queue_drops++;
         dropped_events++;
-        if (event.subtype == 0x80) {
-            ESP_LOGW(TAG, "BEACON QUEUE FULL: dropped");
-        }
-    } else if (event.subtype == 0x80) {
-        ESP_LOGI(TAG, "BEACON QUEUED: will be processed");
-    }
+    } 
 }
 
 static void update_ap_table(const management_event_t *event)
@@ -522,16 +459,6 @@ static void update_ap_table(const management_event_t *event)
 
     portEXIT_CRITICAL(&stats_mux);
 
-    ESP_LOGI(
-        TAG,
-        "AP %02X:%02X:%02X:%02X:%02X:%02X | SSID=%s | RSSI=%d | CH=%u | %s",
-        event->bssid[0], event->bssid[1], event->bssid[2],
-        event->bssid[3], event->bssid[4], event->bssid[5],
-        event->ssid[0] ? event->ssid : "<hidden>",
-        event->rssi,
-        event->channel,
-        security_name(event->security)
-    );
 }
 
 static void process_management_event(const management_event_t *event)
@@ -546,16 +473,6 @@ static void process_management_event(const management_event_t *event)
         monitor_stats.probe_requests++;
         portEXIT_CRITICAL(&stats_mux);
 
-        ESP_LOGI(
-            TAG,
-            "PROBE REQ | client=%02X:%02X:%02X:%02X:%02X:%02X "
-            "| SSID=%s | RSSI=%d | CH=%u",
-            event->source[0], event->source[1], event->source[2],
-            event->source[3], event->source[4], event->source[5],
-            event->ssid[0] ? event->ssid : "<wildcard>",
-            event->rssi,
-            event->channel
-        );
         return;
     }
 
@@ -592,16 +509,6 @@ static void process_management_event(const management_event_t *event)
 
     portEXIT_CRITICAL(&stats_mux);
 
-    ESP_LOGI(
-        TAG,
-        "MGMT subtype=0x%02X | source=%02X:%02X:%02X:%02X:%02X:%02X "
-        "| RSSI=%d | CH=%u",
-        event->subtype,
-        event->source[0], event->source[1], event->source[2],
-        event->source[3], event->source[4], event->source[5],
-        event->rssi,
-        event->channel
-    );
 }
 
 static void monitor_task(void *argument)
@@ -616,37 +523,8 @@ static void monitor_task(void *argument)
                 pdMS_TO_TICKS(5000)
             ) == pdTRUE) {
             process_management_event(&event);
-        } else {
-            ESP_LOGI(
-                TAG,
-                "RX diag: callbacks=%lu mgmt=%lu other=%lu "
-                "short=%lu non_beacon=%lu beacon_candidates=%lu "
-                "parse_reject=%lu queue_drop=%lu",
-                (unsigned long)rx_callback_total,
-                (unsigned long)rx_mgmt_total,
-                (unsigned long)rx_other_total,
-                (unsigned long)rx_short_frames,
-                (unsigned long)rx_non_beacon_mgmt,
-                (unsigned long)rx_beacon_candidates,
-                (unsigned long)rx_parse_rejects,
-                (unsigned long)rx_queue_drops
-            );
+        } 
 
-            if (rx_sample_valid) {
-                ESP_LOGI(
-                    TAG,
-                    "First MGMT sample: dump_len=%u sig_len=%u "
-                    "fc=0x%02X channel=%u rssi=%d",
-                    (unsigned)rx_sample_dump_len,
-                    (unsigned)rx_sample_sig_len,
-                    (unsigned)rx_sample_fc,
-                    (unsigned)rx_sample_channel,
-                    (int)rx_sample_rssi
-                );
-            } else {
-                ESP_LOGI(TAG, "No management-frame sample received yet");
-            }
-        }
     }
 }
 
@@ -657,12 +535,16 @@ static void monitor_task(void *argument)
  */
 static const uint8_t monitor_channels[] = {
     /* 2.4 GHz */
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+    //1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+    //1,
 
     /* 5 GHz: lower and DFS channel blocks */
-    36, 40, 44, 48,
-    52, 56, 60, 64,
-    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140
+    //36, 40, 44, 48,
+    //52, 56, 60, 64,
+    //100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140
+
+    //56, 132, 
+    108
 };
 
 static void channel_hopper_task(void *argument)
@@ -688,20 +570,7 @@ static void channel_hopper_task(void *argument)
             monitor_stats.band_5ghz = (channel >= 36);
             portEXIT_CRITICAL(&stats_mux);
 
-            ESP_LOGD(
-                TAG,
-                "HOP: %s channel %u",
-                channel >= 36 ? "5 GHz" : "2.4 GHz",
-                (unsigned)channel
-            );
-        } else {
-            ESP_LOGD(
-                TAG,
-                "Channel %u unavailable under current driver/regulatory settings: %s",
-                (unsigned)channel,
-                esp_err_to_name(err)
-            );
-        }
+        } 
 
         index++;
         if (index >= channel_count) {
@@ -744,7 +613,6 @@ esp_err_t wifi_monitor_start(void)
 
     if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
         err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGE(TAG, "NVS needs recovery; refusing to erase it");
         return err;
     }
 
@@ -764,7 +632,6 @@ esp_err_t wifi_monitor_start(void)
 
     wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
 
-    ESP_LOGI(TAG, "Initializing Wi-Fi driver");
     ESP_ERROR_CHECK(esp_wifi_init(&config));
 
     /*
@@ -783,9 +650,8 @@ esp_err_t wifi_monitor_start(void)
      */
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous_rx_cb(promiscuous_rx));
 
-    ESP_LOGI(TAG, "Starting Wi-Fi in passive station mode");
-    ESP_ERROR_CHECK(esp_wifi_start());
 
+    ESP_ERROR_CHECK(esp_wifi_start());
     /*
      * The C5 supports 2.4 GHz + 5 GHz in AUTO band mode.
      */
@@ -794,7 +660,6 @@ esp_err_t wifi_monitor_start(void)
     /*
      * Set the channel before enabling promiscuous mode.
      */
-    ESP_LOGI(TAG, "Setting initial channel to 1");
     ESP_ERROR_CHECK(esp_wifi_set_channel(
         1,
         WIFI_SECOND_CHAN_NONE
@@ -809,13 +674,11 @@ esp_err_t wifi_monitor_start(void)
         .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT
     };
 
-    ESP_LOGI(TAG, "Setting management-only filter");
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous_filter(&filter));
 
     /*
      * Now enable promiscuous mode.
      */
-    ESP_LOGI(TAG, "Enabling promiscuous mode");
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
 
     portENTER_CRITICAL(&stats_mux);
@@ -824,7 +687,6 @@ esp_err_t wifi_monitor_start(void)
     monitor_stats.monitor_ready = true;
     portEXIT_CRITICAL(&stats_mux);
 
-    ESP_LOGI(TAG, "Starting channel hopper task");
     BaseType_t hopper_result = xTaskCreate(
         channel_hopper_task,
         "wifi_hopper",
@@ -835,20 +697,12 @@ esp_err_t wifi_monitor_start(void)
     );
 
     if (hopper_result != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create channel hopper task");
-
         portENTER_CRITICAL(&stats_mux);
         monitor_stats.monitor_ready = false;
         portEXIT_CRITICAL(&stats_mux);
-
         ESP_ERROR_CHECK(esp_wifi_set_promiscuous(false));
         return ESP_ERR_NO_MEM;
     }
-
-    ESP_LOGI(
-        TAG,
-        "Passive RX enabled | country=PT | band mode=2.4+5 GHz"
-    );
 
     return ESP_OK;
 }
@@ -867,14 +721,10 @@ void wifi_monitor_get_stats(wifi_monitor_stats_t *stats)
 
 void wifi_monitor_stop(void)
 {
-    ESP_LOGI(TAG, "Stopping WiFi monitor");
-    
     portENTER_CRITICAL(&stats_mux);
     monitor_stats.monitor_ready = false;
     portEXIT_CRITICAL(&stats_mux);
     
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(false));
     ESP_ERROR_CHECK(esp_wifi_stop());
-    
-    ESP_LOGI(TAG, "WiFi monitor stopped");
 }
