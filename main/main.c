@@ -3,7 +3,9 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
+#include <inttypes.h>
 
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -34,8 +36,6 @@
 #define JUMPER_MODE_PIN 0   /* GPIO0: LOW=WiFi, HIGH=BLE */
 
 #define FRAME_BYTES     (LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t))
-
-static const char *TAG = "LUSI_DISPLAY";
 
 /* Operating modes */
 typedef enum {
@@ -169,7 +169,7 @@ static void draw_text(int x, int y, const char *text, int scale,
 }
 
 static uint32_t frame_counter = 0;
-static uint32_t uptime_seconds = 0;  /* Continuous uptime counter */
+static int64_t uptime_start_time_us = 0;  /* Continuous uptime counter */
 
 static void draw_line(int x1, int y1, int x2, int y2, uint16_t color)
 {
@@ -199,17 +199,14 @@ static void render_screen(const wifi_monitor_stats_t *stats, const ble_monitor_s
         framebuffer[i] = COLOR_BG;
     }
 
-    /* Update timer - continuous counter regardless of mode */
-    uptime_seconds++;
+    /* Calculate actual elapsed uptime */
+    uint64_t elapsed_ms =
+        (uint64_t)((esp_timer_get_time() - uptime_start_time_us) / 1000ULL);
 
-    /* Debug: Log timer every 5 seconds */
-    static uint32_t last_log_time = 0;
-    if (uptime_seconds % 50 == 0 && uptime_seconds != last_log_time) {
-        last_log_time = uptime_seconds;
-        uint32_t hours = uptime_seconds / 3600;
-        uint32_t minutes = (uptime_seconds % 3600) / 60;
-        uint32_t secs = uptime_seconds % 60;
-    }
+    uint64_t hours = elapsed_ms / 3600000ULL;
+    uint32_t minutes = (elapsed_ms / 60000ULL) % 60;
+    uint32_t seconds = (elapsed_ms / 1000ULL) % 60;
+    uint32_t milliseconds = elapsed_ms % 1000;
 
     /* === TOP HEADER: APPLICATION LABEL === */
     draw_text(50, 5, "LUSI SCANNER", 1, COLOR_MNPINK);
@@ -315,12 +312,18 @@ static void render_screen(const wifi_monitor_stats_t *stats, const ble_monitor_s
 
     draw_line(0, 165, 213, 165, COLOR_GRID);
 
-    /* === BOTTOM: Timer - large display at bottom left === */
-    uint32_t hours = uptime_seconds / 3600;
-    uint32_t minutes = (uptime_seconds % 3600) / 60;
-    uint32_t seconds = uptime_seconds % 60;
-    snprintf(line, sizeof(line), "%02lu:%02lu:%02lu", hours, minutes, seconds);
-    draw_text(10, 145, line, 2, COLOR_PRIMARY);  /* 2x scale, bottom left */
+    /* === BOTTOM: REAL-TIME UPTIME === */
+    snprintf(
+        line,
+        sizeof(line),
+        "%02" PRIu64 ":%02" PRIu32 ":%02" PRIu32 ".%03" PRIu32,
+        hours,
+        minutes,
+        seconds,
+        milliseconds
+    );
+
+    draw_text(10, 145, line, 2, COLOR_PRIMARY);
 
 
 
@@ -419,7 +422,6 @@ static void display_task(void *argument)
     (void)argument;
 
     wifi_monitor_stats_t stats = {0};
-    wifi_monitor_stats_t last_stats = {0};
     ble_monitor_stats_t ble_stats = {0};
 
     while (true) {
@@ -428,7 +430,6 @@ static void display_task(void *argument)
         
         /* Always render to keep timer updating */
         render_screen(&stats, &ble_stats);
-        last_stats = stats;
 
         vTaskDelay(pdMS_TO_TICKS(100));  /* Reduced: check every 100ms */
     }
@@ -550,7 +551,7 @@ static operating_mode_t detect_mode_from_jumper(void)
 
 void app_main(void)
 {
-
+    uptime_start_time_us = esp_timer_get_time();
     /* Initialize NVS - required for Bluetooth and WiFi */
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
