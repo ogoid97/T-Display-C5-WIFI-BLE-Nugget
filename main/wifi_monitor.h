@@ -16,6 +16,13 @@ typedef struct {
     uint32_t action_frames;
     uint32_t other_management_frames;
     uint32_t rx_count;
+    uint32_t management_frames;
+    uint32_t mgmt_per_sec;
+    uint32_t retry_frames;
+    uint32_t frames_24ghz;
+    uint32_t frames_5ghz;
+    uint32_t rejected_frames;
+    uint32_t ap_queue_drops;
     int8_t strongest_rssi;
     uint8_t channel;
     bool band_5ghz;

@@ -190,6 +190,95 @@ static void draw_line(int x1, int y1, int x2, int y2, uint16_t color)
     }
 }
 
+/* Each cell has a fixed label and value area. A uint32_t needs at most
+ * 59 pixels at scale 1 or 118 at scale 2, including internal spacing. */
+static void draw_grid(int columns, int rows)
+{
+    for (int i = 0; i <= rows; ++i) {
+        int y = 15 + i * 120 / rows;
+        draw_line(0, y, LCD_WIDTH - 1, y, COLOR_GRID);
+    }
+    for (int i = 1; i < columns; ++i) {
+        int x = i * LCD_WIDTH / columns;
+        draw_line(x, 15, x, 135, COLOR_GRID);
+    }
+}
+
+static void metric(int index, const char *label, uint32_t count,
+                   const char *override_text, uint16_t color)
+{
+    const bool wifi = current_mode == MODE_WIFI;
+    const int columns = wifi ? 4 : 2;
+    const int width = LCD_WIDTH / columns;
+    const int scale = wifi ? 1 : 2;
+    const int center = (index % columns) * width + width / 2;
+    const int top = 15 + (index / columns) * (wifi ? 24 : 30);
+    char digits[11];
+    if (!override_text) {
+        snprintf(digits, sizeof(digits), "%" PRIu32, count);
+        override_text = digits;
+    }
+    draw_text(center - 3 * (int)strlen(label), top + 4, label, 1, COLOR_DARK);
+    draw_text(center - 3 * scale * (int)strlen(override_text), top + 13,
+              override_text, scale, color);
+}
+
+static void counter(int index, const char *label, uint32_t count)
+{
+    metric(index, label, count, NULL, COLOR_CYAN);
+}
+
+static void signal_cell(int index, const char *label, bool valid, int8_t rssi)
+{
+    char value[8] = "--";
+    if (valid) snprintf(value, sizeof(value), "%d", (int)rssi);
+    metric(index, label, 0, value, COLOR_CYAN);
+}
+
+static void draw_wifi(const wifi_monitor_stats_t *s)
+{
+    draw_grid(4, 5);
+    counter(0, "APS", s->ap_count);
+    counter(1, "CHANNEL", s->channel);
+    signal_cell(2, "PEAK DBM", s->has_signal, s->strongest_rssi);
+    counter(3, "MGMT PER SEC", s->mgmt_per_sec);
+
+    counter(4, "BEACONS", s->beacon_count);
+    counter(5, "PROBE REQ", s->probe_requests);
+    counter(6, "PROBE RESP", s->probe_responses);
+    counter(7, "MGMT TOTAL", s->management_frames);
+
+    counter(8, "AUTH", s->authentication_frames);
+    counter(9, "ASSOC", s->association_frames);
+    counter(10, "DEAUTH", s->deauthentication_frames);
+    counter(11, "DISASSOC", s->disassociation_frames);
+
+    counter(12, "ACTION", s->action_frames);
+    counter(13, "OTHER", s->other_management_frames);
+    counter(14, "RETRIES", s->retry_frames);
+    counter(15, "RX", s->rx_count);
+
+    counter(16, "2.4G MGMT", s->frames_24ghz);
+    counter(17, "5G MGMT", s->frames_5ghz);
+    counter(18, "REJECTED", s->rejected_frames);
+    counter(19, "AP Q DROPS", s->ap_queue_drops);
+}
+
+static void draw_ble(const ble_monitor_stats_t *s)
+{
+    draw_grid(2, 4);
+    counter(0, "DEVICES", s->devices_found);
+    counter(1, "ADV PACKETS", s->advertisements_rx);
+    counter(2, "ADV PER SEC", s->ad_rate_per_sec);
+    signal_cell(3, "STRONGEST DBM", s->has_signal, s->strongest_rssi);
+    counter(4, "ACTIVITY COUNTER", s->duckies_detected);
+    counter(5, "PROXIMITY -30 DBM", s->sus_proximity);
+    metric(6, "ADV FLOOD", 0, s->ad_flood_detected ? "YES" : "NO",
+           s->ad_flood_detected ? COLOR_MNPINK : COLOR_CYAN);
+    metric(7, "CONN ATTEMPTS", s->connection_attempts,
+           s->connection_attempts_available ? NULL : "N-A", COLOR_YELLOW);
+}
+
 static void render_screen(const wifi_monitor_stats_t *stats, const ble_monitor_stats_t *ble_stats)
 {
     char line[64];
@@ -223,94 +312,11 @@ static void render_screen(const wifi_monitor_stats_t *stats, const ble_monitor_s
         draw_text(240, 5, "[BLE]", 1, (ble_stats && ble_stats->monitor_ready) ? COLOR_GREEN : COLOR_LBLUE);
     }
 
-    /* === DIVIDER: 2/3 WiFi (213px) | 1/3 BLE (107px) === */
-    draw_line(0, 15, 320, 15, COLOR_GRID);  /* Top border */
-    draw_line(213, 15, 213, 165, COLOR_GRID); /* Vertical divider at X=213 */
-
-    /* ===== LEFT SIDE: WIFI (2/3) ===== */
-    
-    /* Row 1: AP, CH, RX, RSSI, Band */
-    snprintf(line, sizeof(line), "AP:%lu", (unsigned long)stats->ap_count);
-    draw_text(15, 20, line, 1, COLOR_CYAN);
-    
-    snprintf(line, sizeof(line), "CH:%u", stats->channel);
-    draw_text(65, 20, line, 1, COLOR_CYAN);
-
-    snprintf(line, sizeof(line), "TOTAL:%lu", 
-             (unsigned long)(stats->beacon_count + stats->probe_requests + 
-                           stats->probe_responses + stats->authentication_frames +
-                           stats->association_frames + stats->deauthentication_frames +
-                           stats->action_frames + stats->disassociation_frames +
-                           stats->other_management_frames));
-    draw_text(115, 20, line, 1, COLOR_CYAN);
-    
-
-    draw_line(0, 29, 213, 29, COLOR_GRID);
-
-    /* Row 2: BEACON, PROBE, AUTH, ASSOC - Labels */
-    draw_text(15, 35, "BEACON", 1, COLOR_DARK);
-    draw_text(65, 35, "PROBE", 1, COLOR_DARK);
-    draw_text(115, 35, "AUTH", 1, COLOR_DARK);
-    draw_text(165, 35, "ASSOC", 1, COLOR_DARK);
-
-    /* Row 2: Values */
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->beacon_count);
-    draw_text(15, 44, line, 1, COLOR_CYAN);
-    
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->probe_requests);
-    draw_text(65, 44, line, 1, COLOR_CYAN);
-    
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->authentication_frames);
-    draw_text(115, 44, line, 1, COLOR_CYAN);
-    
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->association_frames);
-    draw_text(165, 44, line, 1, COLOR_CYAN);
-
-    draw_line(0, 53, 213, 53, COLOR_GRID);
-
-    /* Row 3: DEAUTH, PRB-RP, ACTION, DISASSOC - Labels */
-    draw_text(15, 59, "DEAUTH", 1, COLOR_DARK);
-    draw_text(65, 59, "PRB-RP", 1, COLOR_DARK);
-    draw_text(115, 59, "ACTION", 1, COLOR_DARK);
-    draw_text(165, 59, "DISASC", 1, COLOR_DARK);
-
-    /* Row 3: Values */
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->deauthentication_frames);
-    draw_text(15, 68, line, 1, COLOR_CYAN);
-    
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->probe_responses);
-    draw_text(65, 68, line, 1, COLOR_CYAN);
-    
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->action_frames);
-    draw_text(115, 68, line, 1, COLOR_CYAN);
-    
-    snprintf(line, sizeof(line), "%lu", (unsigned long)stats->disassociation_frames);
-    draw_text(165, 68, line, 1, COLOR_CYAN);
-
-    draw_line(0, 77, 213, 77, COLOR_GRID);
-
-    /* Row 4: OTHER MANAGEMENT and STATUS */
-    snprintf(line, sizeof(line), "OTHER:%lu", (unsigned long)stats->other_management_frames);
-    draw_text(15, 83, line, 1, COLOR_DARK);
-
-
-    /* Row 5: Total */
-    snprintf(line, sizeof(line), "RX:%lu", (unsigned long)stats->rx_count);
-    draw_text(15, 98, line, 1, COLOR_DARK);
-
-    draw_line(0, 107, 213, 107, COLOR_GRID);
-
-    /* Row 6: Signal info */
-    if (stats->has_signal) {
-        snprintf(line, sizeof(line), "RSSI:%d DBM", (int)stats->strongest_rssi);
+    if (current_mode == MODE_WIFI) {
+        draw_wifi(stats);
     } else {
-        snprintf(line, sizeof(line), "RSSI:-- DBM");
+        draw_ble(ble_stats);
     }
-    draw_text(15, 113, line, 1, COLOR_CYAN);
-
-    draw_line(0, 122, 213, 122, COLOR_GRID);
-
-    draw_line(0, 165, 213, 165, COLOR_GRID);
 
     /* === BOTTOM: REAL-TIME UPTIME === */
     snprintf(
@@ -324,85 +330,6 @@ static void render_screen(const wifi_monitor_stats_t *stats, const ble_monitor_s
     );
 
     draw_text(10, 145, line, 2, COLOR_PRIMARY);
-
-
-
-
-
-
-
-
-
-    /* ===== RIGHT SIDE: BLE (1/3) ===== */
-    /* Metrics are sourced from ble_monitor_get_stats(). The scanner remains passive. */
-
-    draw_text(220, 18, "DEVICES", 1, COLOR_DARK);
-    if (ble_stats) {
-        snprintf(line, sizeof(line), "%lu", (unsigned long)ble_stats->devices_found);
-    } else {
-        snprintf(line, sizeof(line), "--");
-    }
-    draw_text(220, 26, line, 1, COLOR_CYAN);
-    draw_line(213, 35, 320, 35, COLOR_GRID);
-
-    draw_text(220, 38, "ADV PACKET COUNT", 1, COLOR_DARK);
-    if (ble_stats) {
-        snprintf(line, sizeof(line), "%lu", (unsigned long)ble_stats->advertisements_rx);
-    } else {
-        snprintf(line, sizeof(line), "--");
-    }
-    draw_text(220, 46, line, 1, COLOR_CYAN);
-    draw_line(213, 55, 320, 55, COLOR_GRID);
-
-    draw_text(220, 58, "RATE PER SEC", 1, COLOR_DARK);
-    if (ble_stats) {
-        snprintf(line, sizeof(line), "%lu", (unsigned long)ble_stats->ad_rate_per_sec);
-    } else {
-        snprintf(line, sizeof(line), "--");
-    }
-    draw_text(220, 66, line, 1, COLOR_CYAN);
-    draw_line(213, 75, 320, 75, COLOR_GRID);
-
-    draw_text(220, 78, "ACTIVITY COUNTER", 1, COLOR_DARK);
-    if (ble_stats) {
-        snprintf(line, sizeof(line), "%lu", (unsigned long)ble_stats->duckies_detected);
-    } else {
-        snprintf(line, sizeof(line), "--");
-    }
-    draw_text(220, 86, line, 1, COLOR_CYAN);
-    draw_line(213, 95, 320, 95, COLOR_GRID);
-
-    const bool adv_flood = (ble_stats != NULL) && ble_stats->ad_flood_detected;
-    draw_text(220, 98, "ADV FLOOD", 1, adv_flood ? COLOR_MNPINK : COLOR_DARK);
-    snprintf(line, sizeof(line), "%s", ble_stats ? (adv_flood ? "YES" : "NO") : "--");
-    draw_text(220, 106, line, 1, adv_flood ? COLOR_MNPINK : COLOR_CYAN);
-    draw_line(213, 115, 320, 115, COLOR_GRID);
-
-    draw_text(220, 118, "CONN ATTEMPTS", 1, COLOR_DARK);
-    if (ble_stats && ble_stats->connection_attempts_available) {
-        snprintf(line, sizeof(line), "%lu", (unsigned long)ble_stats->connection_attempts);
-    } else {
-        /* Not observable by this passive scanner. Kept as a future metric slot. */
-        snprintf(line, sizeof(line), "N-A");
-    }
-    draw_text(220, 126, line, 1, COLOR_YELLOW);
-    draw_line(213, 135, 320, 135, COLOR_GRID);
-
-    draw_text(220, 138, "PROXIMITY -30", 1, COLOR_DARK);
-    if (ble_stats) {
-        snprintf(line, sizeof(line), "%lu", (unsigned long)ble_stats->sus_proximity);
-    } else {
-        snprintf(line, sizeof(line), "--");
-    }
-    draw_text(220, 146, line, 1, COLOR_CYAN);
-    if (ble_stats && ble_stats->has_signal) {
-        snprintf(line, sizeof(line), "RSSI:%d", (int)ble_stats->strongest_rssi);
-    } else {
-        snprintf(line, sizeof(line), "RSSI:--");
-    }
-    draw_text(220, 156, line, 1, COLOR_PRIMARY);
-
-
     draw_line(0, 165, 320, 165, COLOR_GRID);  /* Bottom border */
 
     ESP_ERROR_CHECK(
@@ -425,11 +352,13 @@ static void display_task(void *argument)
     ble_monitor_stats_t ble_stats = {0};
 
     while (true) {
-        wifi_monitor_get_stats(&stats);
-        ble_monitor_get_stats(&ble_stats);
-        
-        /* Always render to keep timer updating */
-        render_screen(&stats, &ble_stats);
+        if (current_mode == MODE_WIFI) {
+            wifi_monitor_get_stats(&stats);
+            render_screen(&stats, NULL);
+        } else {
+            ble_monitor_get_stats(&ble_stats);
+            render_screen(NULL, &ble_stats);
+        }
 
         vTaskDelay(pdMS_TO_TICKS(100));  /* Reduced: check every 100ms */
     }
@@ -573,11 +502,6 @@ void app_main(void)
 
     lcd_init();
 
-    wifi_monitor_stats_t initial_stats = {0};
-    ble_monitor_stats_t initial_ble_stats = {0};
-    render_screen(&initial_stats, &initial_ble_stats);
-
-    
     /* Detect mode from jumper pin at boot */
     current_mode = detect_mode_from_jumper();
     

@@ -8,7 +8,7 @@
 #include "freertos/task.h"
 
 #include "esp_event.h"
-#include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
@@ -17,514 +17,101 @@
 
 #define EVENT_QUEUE_LENGTH    16
 #define MAX_TRACKED_APS       100
-#define SSID_LENGTH           100
 #define CHANNEL_DWELL_MS 300
-static const char *TAG = "LUSI_WIFI";
-
-typedef enum {
-    MGMT_EVENT_AP_ADVERTISEMENT = 0,
-    MGMT_EVENT_PROBE_REQUEST,
-    MGMT_EVENT_OTHER
-} management_event_kind_t;
 
 typedef struct {
-    management_event_kind_t kind;
-    uint8_t subtype;
-    uint8_t source[6];
     uint8_t bssid[6];
-    char ssid[SSID_LENGTH + 1];
-    int8_t rssi;
-    uint8_t channel;
-    uint8_t security;
 } management_event_t;
 
-typedef struct {
-    bool used;
-    uint8_t bssid[6];
-    char ssid[SSID_LENGTH + 1];
-    int8_t rssi;
-    uint8_t channel;
-    uint8_t security;
-    uint32_t seen;
-} ap_record_t;
-
-enum {
-    SECURITY_OPEN = 0,
-    SECURITY_WEP,
-    SECURITY_WPA,
-    SECURITY_RSN
-};
-
 static QueueHandle_t management_queue;
-static ap_record_t ap_table[MAX_TRACKED_APS];
-static uint32_t total_beacons;
-static uint32_t dropped_events;
-
 static wifi_monitor_stats_t monitor_stats;
 static portMUX_TYPE stats_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t rate_start_us;
+static uint32_t rate_start_count;
 
-
-/* Temporary receive diagnostics. */
-static volatile uint32_t rx_callback_total;
-static volatile uint32_t rx_mgmt_total;
-static volatile uint32_t rx_other_total;
-static volatile uint32_t rx_short_frames;
-static volatile uint32_t rx_non_beacon_mgmt;
-static volatile uint32_t rx_beacon_candidates;
-static volatile uint32_t rx_parse_rejects;
-static volatile uint32_t rx_queue_drops;
-static volatile bool rx_sample_valid;
-static volatile uint16_t rx_sample_dump_len;
-static volatile uint16_t rx_sample_sig_len;
-static volatile uint8_t rx_sample_fc;
-static volatile uint8_t rx_sample_channel;
-static volatile int8_t rx_sample_rssi;
-
-static const char *security_name(uint8_t security)
+/* Only BSSID deduplication needs a worker. Queue pressure and the
+ * 100-entry tracking limit must never suppress frame counters. */
+static void monitor_task(void *argument)
 {
-    switch (security) {
-    case SECURITY_OPEN: return "OPEN";
-    case SECURITY_WEP:  return "WEP";
-    case SECURITY_WPA:  return "WPA";
-    case SECURITY_RSN:  return "RSN";
-    default:            return "UNKNOWN";
+    (void)argument;
+    static management_event_t aps[MAX_TRACKED_APS];
+    size_t used = 0;
+    management_event_t event;
+    while (true) {
+        if (xQueueReceive(management_queue, &event, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (used == MAX_TRACKED_APS) continue;
+        size_t i = 0;
+        while (i < used && memcmp(aps[i].bssid, event.bssid, 6) != 0) ++i;
+        if (i == used) {
+            aps[used++] = event;
+            portENTER_CRITICAL(&stats_mux);
+            monitor_stats.ap_count = used;
+            portEXIT_CRITICAL(&stats_mux);
+        }
     }
 }
 
-static void parse_ssid_information_elements(
-    const uint8_t *frame,
-    uint16_t length,
-    size_t offset,
-    char *ssid
-)
+/* Called with stats_mux held. Each accepted frame has one subtype.
+ * Band and retry counts are independent breakdowns of the same total. */
+static void count_subtype(uint8_t subtype)
 {
-    ssid[0] = '\0';
-
-    while (offset + 2 <= length) {
-        const uint8_t id = frame[offset];
-        const uint8_t size = frame[offset + 1];
-        offset += 2;
-
-        if (offset + size > length) {
-            break;
-        }
-
-        if (id == 0) {
-            size_t copy_length = size;
-
-            if (copy_length > SSID_LENGTH) {
-                copy_length = SSID_LENGTH;
-            }
-
-            for (size_t i = 0; i < copy_length; i++) {
-                const uint8_t c = frame[offset + i];
-                ssid[i] = (c >= 32 && c <= 126) ? (char)c : '.';
-            }
-
-            ssid[copy_length] = '\0';
-            return;
-        }
-
-        offset += size;
+    switch (subtype) {
+    case 0x80: monitor_stats.beacon_count++; break;
+    case 0x40: monitor_stats.probe_requests++; break;
+    case 0x50: monitor_stats.probe_responses++; break;
+    case 0x00: case 0x10: case 0x20: case 0x30:
+        monitor_stats.association_frames++; break;
+    case 0xB0: monitor_stats.authentication_frames++; break;
+    case 0xC0: monitor_stats.deauthentication_frames++; break;
+    case 0xA0: monitor_stats.disassociation_frames++; break;
+    case 0xD0: case 0xE0: monitor_stats.action_frames++; break;
+    default: monitor_stats.other_management_frames++; break;
     }
 }
 
-static bool parse_ap_advertisement(
-    const wifi_promiscuous_pkt_t *packet,
-    management_event_t *event
-)
+static void promiscuous_rx(void *buffer, wifi_promiscuous_pkt_type_t type)
 {
-    const uint8_t *frame = packet->payload;
-    uint16_t length = packet->rx_ctrl.sig_len;
-
-    /* ESP32 includes FCS (4 bytes) in sig_len, but we don't process it. */
-    if (length >= 4) {
-        length -= 4;
-    } else {
-        return false;
-    }
-
-    /* Beacon and Probe Response: 24-byte header + 12 fixed bytes minimum. */
-    if (length < 36 || length > 2500) {
-        return false;
-    }
-
-    if ((frame[0] & 0xFC) != 0x80 &&
-        (frame[0] & 0xFC) != 0x50) {
-        return false;
-    }
-
-    event->kind = MGMT_EVENT_AP_ADVERTISEMENT;
-    event->subtype = frame[0] & 0xFC;
-
-    memcpy(event->bssid, frame + 16, 6);
-    memcpy(event->source, frame + 10, 6);
-
-    event->rssi = packet->rx_ctrl.rssi;
-    event->channel = packet->rx_ctrl.channel;
-    event->ssid[0] = '\0';
-
-    const uint16_t capability =
-        (uint16_t)frame[34] | ((uint16_t)frame[35] << 8);
-
-    bool has_rsn = false;
-    bool has_wpa = false;
-
-    event->security =
-        (capability & 0x0010) ? SECURITY_WEP : SECURITY_OPEN;
-
-    size_t offset = 36;
-
-    while (offset + 2 <= length) {
-        const uint8_t id = frame[offset];
-        const uint8_t size = frame[offset + 1];
-        offset += 2;
-
-        if (offset + size > length) {
-            break;
-        }
-
-        const uint8_t *data = frame + offset;
-
-        if (id == 0) {
-            size_t copy_length = size;
-
-            if (copy_length > SSID_LENGTH) {
-                copy_length = SSID_LENGTH;
-            }
-
-            for (size_t i = 0; i < copy_length; i++) {
-                const uint8_t c = data[i];
-                event->ssid[i] =
-                    (c >= 32 && c <= 126) ? (char)c : '.';
-            }
-
-            event->ssid[copy_length] = '\0';
-        } else if (id == 48) {
-            has_rsn = true;
-        } else if (
-            id == 221 &&
-            size >= 4 &&
-            data[0] == 0x00 &&
-            data[1] == 0x50 &&
-            data[2] == 0xF2 &&
-            data[3] == 0x01
-        ) {
-            has_wpa = true;
-        }
-
-        offset += size;
-    }
-
-    if (has_rsn) {
-        event->security = SECURITY_RSN;
-    } else if (has_wpa) {
-        event->security = SECURITY_WPA;
-    }
-
-    return true;
-}
-
-static bool parse_probe_request(
-    const wifi_promiscuous_pkt_t *packet,
-    management_event_t *event
-)
-{
-    const uint8_t *frame = packet->payload;
-    uint16_t length = packet->rx_ctrl.sig_len;
-
-    /* ESP32 includes FCS (4 bytes) in sig_len. */
-    if (length >= 4) {
-        length -= 4;
-    } else {
-        return false;
-    }
-
-    /* Probe Request: 24-byte management header, followed by IEs. */
-    if (length < 24 || length > 2500) {
-        return false;
-    }
-
-    if ((frame[0] & 0xFC) != 0x40) {
-        return false;
-    }
-
-    event->kind = MGMT_EVENT_PROBE_REQUEST;
-    event->subtype = 0x40;
-
-    /* Address 2 is the transmitting client address. */
-    memcpy(event->source, frame + 10, 6);
-
-    event->rssi = packet->rx_ctrl.rssi;
-    event->channel = packet->rx_ctrl.channel;
-    event->ssid[0] = '\0';
-
-    parse_ssid_information_elements(
-        frame,
-        length,
-        24,
-        event->ssid
-    );
-
-    return true;
-}
-
-static void promiscuous_rx(
-    void *buffer,
-    wifi_promiscuous_pkt_type_t type
-)
-{
-    rx_callback_total++;
-    
-    /* Log EVERY callback */
-    static uint32_t callback_count = 0;
-    callback_count++;
-
-    
-    /* Log first callback ever received */
-    static bool first_callback = true;
-    if (first_callback) {
-        first_callback = false;
-    }
+    if (type != WIFI_PKT_MGMT) return;
+    const wifi_promiscuous_pkt_t *packet = buffer;
+    /* sig_len includes four FCS bytes. Only read the MAC header. */
+    const unsigned len = packet ? packet->rx_ctrl.sig_len : 0;
+    const uint8_t *frame = packet ? packet->payload : NULL;
+    const bool header_ok = len >= 28 && len <= 2504 && !(frame[0] & 0x0F);
+    const uint8_t subtype = header_ok ? frame[0] : 0;
+    const bool advert = subtype == 0x80 || subtype == 0x50;
 
     portENTER_CRITICAL(&stats_mux);
     monitor_stats.rx_count++;
-    portEXIT_CRITICAL(&stats_mux);
-
-    if (buffer == NULL) {
+    if (!header_ok || (advert && len < 40)) {
+        monitor_stats.rejected_frames++;
+        portEXIT_CRITICAL(&stats_mux);
         return;
     }
 
-    /*
-     * Log the first occurrence of each promiscuous packet type.
-     * ESP-IDF documents wifi_promiscuous_pkt_t for all four types.
-     * MISC has zero payload, so never dereference its payload.
-     */
-    static uint32_t rx_type_log_mask = 0;
-    const uint32_t type_value = (uint32_t)type;
+    monitor_stats.management_frames++;
+    count_subtype(subtype);
+    if (frame[1] & 0x08) monitor_stats.retry_frames++;
+    const unsigned channel = packet->rx_ctrl.channel;
+    if (channel >= 36) monitor_stats.frames_5ghz++;
+    else if (channel >= 1 && channel <= 14) monitor_stats.frames_24ghz++;
 
-    if (type_value <= (uint32_t)WIFI_PKT_MISC) {
-        const uint32_t type_bit = 1U << type_value;
-
-        if ((rx_type_log_mask & type_bit) == 0) {
-            rx_type_log_mask |= type_bit;
-
-            const wifi_promiscuous_pkt_t *sample = buffer;
-            const uint16_t sample_len = sample->rx_ctrl.sig_len;
-            const unsigned first_byte_valid =
-                (type != WIFI_PKT_MISC && sample_len > 0);
-
-        }
-    } 
-
-    if (type != WIFI_PKT_MGMT) {
-        rx_other_total++;
-        return;
-    }
-
-    rx_mgmt_total++;
-
-    const wifi_promiscuous_pkt_t *packet = buffer;
-    const uint8_t *frame = packet->payload;
-    uint16_t payload_len = packet->rx_ctrl.sig_len;
-
-    /* ESP32 includes FCS (4 bytes) in sig_len. */
-    if (payload_len >= 4) {
-        payload_len -= 4;
-    }
-
-    if (!rx_sample_valid) {
-        rx_sample_dump_len = packet->rx_ctrl.dump_len;
-        rx_sample_sig_len = packet->rx_ctrl.sig_len;
-        rx_sample_fc = payload_len > 0 ? frame[0] : 0;
-        rx_sample_channel = packet->rx_ctrl.channel;
-        rx_sample_rssi = packet->rx_ctrl.rssi;
-        rx_sample_valid = true;
-        
-    }
-
-    /* Every management frame has a 24-byte MAC header. */
-    if (payload_len < 24 || payload_len > 2500) {
-        rx_short_frames++;
-        return;
-    }
-
-    /* Accept only protocol version 0, management frame type. */
-    if ((frame[0] & 0x03) != 0 || (frame[0] & 0x0C) != 0) {
-        rx_non_beacon_mgmt++;
-        return;
-    }
-
-    const uint8_t subtype = frame[0] & 0xFC;
-    management_event_t event = {0};
-
-    event.subtype = subtype;
-    event.rssi = packet->rx_ctrl.rssi;
-    event.channel = packet->rx_ctrl.channel;
-
-    if (subtype == 0x80 || subtype == 0x50) {
-        if (subtype == 0x80) {
-            rx_beacon_candidates++;
-        } else {
-            rx_non_beacon_mgmt++;
-        }
-
-        if (!parse_ap_advertisement(packet, &event)) {
-            rx_parse_rejects++;
-            return;
-        }
-        
-    } else if (subtype == 0x40) {
-        rx_non_beacon_mgmt++;
-
-        if (!parse_probe_request(packet, &event)) {
-            rx_parse_rejects++;
-            return;
-        }
-    } else {
-        rx_non_beacon_mgmt++;
-
-        event.kind = MGMT_EVENT_OTHER;
-        memcpy(event.source, frame + 10, 6);
-        memcpy(event.bssid, frame + 16, 6);
-    }
-
-    if (xQueueSend(management_queue, &event, 0) != pdTRUE) {
-        rx_queue_drops++;
-        dropped_events++;
-    } 
-}
-
-static void update_ap_table(const management_event_t *event)
-{
-    ap_record_t *record = NULL;
-    ap_record_t *free_record = NULL;
-
-    for (size_t i = 0; i < MAX_TRACKED_APS; i++) {
-        if (!ap_table[i].used) {
-            if (free_record == NULL) {
-                free_record = &ap_table[i];
-            }
-            continue;
-        }
-
-        if (memcmp(ap_table[i].bssid, event->bssid, 6) == 0) {
-            record = &ap_table[i];
-            break;
-        }
-    }
-
-    if (record == NULL) {
-        record = free_record;
-    }
-
-    if (record == NULL) {
-        return;
-    }
-
-    const bool is_new_record = !record->used;
-
-    if (!record->used) {
-        memset(record, 0, sizeof(*record));
-        record->used = true;
-        memcpy(record->bssid, event->bssid, 6);
-    }
-
-    memcpy(record->ssid, event->ssid, sizeof(record->ssid));
-    record->rssi = event->rssi;
-    record->channel = event->channel;
-    record->security = event->security;
-    record->seen++;
-
-    portENTER_CRITICAL(&stats_mux);
-
-    if (is_new_record) {
-        monitor_stats.ap_count++;
-    }
-
-    if (event->subtype == 0x80) {
-        total_beacons++;
-        monitor_stats.beacon_count++;
-    } else if (event->subtype == 0x50) {
-        monitor_stats.probe_responses++;
-    }
-
-    monitor_stats.channel = event->channel;
-
-    if (!monitor_stats.has_signal ||
-        event->rssi > monitor_stats.strongest_rssi) {
-        monitor_stats.strongest_rssi = event->rssi;
+    if (advert && (!monitor_stats.has_signal ||
+                   packet->rx_ctrl.rssi > monitor_stats.strongest_rssi)) {
+        monitor_stats.strongest_rssi = packet->rx_ctrl.rssi;
         monitor_stats.has_signal = true;
     }
-
+    const bool track = advert && monitor_stats.ap_count < MAX_TRACKED_APS;
     portEXIT_CRITICAL(&stats_mux);
 
-}
-
-static void process_management_event(const management_event_t *event)
-{
-    if (event->kind == MGMT_EVENT_AP_ADVERTISEMENT) {
-        update_ap_table(event);
-        return;
-    }
-
-    if (event->kind == MGMT_EVENT_PROBE_REQUEST) {
-        portENTER_CRITICAL(&stats_mux);
-        monitor_stats.probe_requests++;
-        portEXIT_CRITICAL(&stats_mux);
-
-        return;
-    }
-
-    portENTER_CRITICAL(&stats_mux);
-
-    switch (event->subtype) {
-    case 0x00: /* Association Request */
-    case 0x10: /* Association Response */
-    case 0x20: /* Reassociation Request */
-    case 0x30: /* Reassociation Response */
-        monitor_stats.association_frames++;
-        break;
-
-    case 0xB0: /* Authentication */
-        monitor_stats.authentication_frames++;
-        break;
-
-    case 0xC0: /* Deauthentication */
-        monitor_stats.deauthentication_frames++;
-        break;
-
-    case 0xA0: /* Disassociation */
-        monitor_stats.disassociation_frames++;
-        break;
-
-    case 0xD0: /* Action */
-        monitor_stats.action_frames++;
-        break;
-
-    default:
-        monitor_stats.other_management_frames++;
-        break;
-    }
-
-    portEXIT_CRITICAL(&stats_mux);
-
-}
-
-static void monitor_task(void *argument)
-{
-    management_event_t event;
-    (void)argument;
-
-    while (true) {
-        if (xQueueReceive(
-                management_queue,
-                &event,
-                pdMS_TO_TICKS(5000)
-            ) == pdTRUE) {
-            process_management_event(&event);
-        } 
-
+    if (track) {
+        management_event_t event;
+        memcpy(event.bssid, frame + 16, sizeof(event.bssid));
+        if (xQueueSend(management_queue, &event, 0) != pdTRUE) {
+            portENTER_CRITICAL(&stats_mux);
+            monitor_stats.ap_queue_drops++;
+            portEXIT_CRITICAL(&stats_mux);
+        }
     }
 }
 
@@ -536,15 +123,17 @@ static void monitor_task(void *argument)
 static const uint8_t monitor_channels[] = {
     /* 2.4 GHz */
     //1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+    1, 2, 3, 4, 5, 6,
     //1,
 
     /* 5 GHz: lower and DFS channel blocks */
     //36, 40, 44, 48,
     //52, 56, 60, 64,
     //100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140
+    100, 104, 108, 132
 
     //56, 132, 
-    108
+    //108
 };
 
 static void channel_hopper_task(void *argument)
@@ -679,6 +268,7 @@ esp_err_t wifi_monitor_start(void)
     /*
      * Now enable promiscuous mode.
      */
+    rate_start_us = esp_timer_get_time();
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
 
     portENTER_CRITICAL(&stats_mux);
@@ -715,6 +305,14 @@ void wifi_monitor_get_stats(wifi_monitor_stats_t *stats)
     }
 
     portENTER_CRITICAL(&stats_mux);
+    const int64_t now = esp_timer_get_time();
+    const int64_t elapsed = now - rate_start_us;
+    if (elapsed >= 1000000) {
+        const uint32_t delta = monitor_stats.management_frames - rate_start_count;
+        monitor_stats.mgmt_per_sec = (uint32_t)((uint64_t)delta * 1000000 / elapsed);
+        rate_start_us = now;
+        rate_start_count = monitor_stats.management_frames;
+    }
     *stats = monitor_stats;
     portEXIT_CRITICAL(&stats_mux);
 }
